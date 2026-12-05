@@ -22,6 +22,7 @@ Recursive download and precache manager for SourceMod servers. List files and fo
 - Never overflows the engine tables: it keeps a configurable share of the download, model and sound tables free, and when its share is used up the remaining files are skipped and the error log says so, instead of the server stopping with `Host_Error`.
 - Keeps server files private: server-side folders and file types are rejected, so a broad entry cannot hand out databases or configs.
 - Skips leftovers in content folders: hidden files, `Thumbs.db`, `desktop.ini`, `.bz2` FastDL copies, temporary files and backups.
+- Map sections: load some entries only on maps with a given prefix, such as `trade_` or `jb_`.
 - Resolves file and folder casing from disk, accepts backslashes, spaces, duplicate slashes and `.` segments.
 - Reports every rejected line with its line number.
 
@@ -61,9 +62,38 @@ materials/models/player/custom_skin
 ```
 
 - **Folders** are processed recursively, up to 16 nested levels.
+- **Map sections** limit entries to some maps (see below).
 - **Models** listed on their own line bring their companion files with them. Inside a folder, companions are added together with their `.mdl`.
 - **Casing** is resolved from disk: `materials/vgui/entities` becomes `materials/VGUI/entities` if that is the real folder name.
 - **List the narrowest folder** that holds your custom content. Every file below a listed folder takes a slot in the engine download table.
+
+### Map sections
+
+A line in brackets starts a section. Entries below it are loaded only on maps whose name starts with one of the listed prefixes, until the next section. `[*]` goes back to every map. Entries before the first section load on every map.
+
+```text
+// Every map
+models/hl1/kleiner
+sound/welcomesound
+
+[trade_]
+// Only maps starting with trade_
+models/pets/zombie
+
+[jb_, ba_jail_]
+// Several prefixes in one section
+models/jail
+
+[de_dust2]
+// A full map name works too
+sound/dust2
+
+[*]
+// Back to every map
+sound/extra
+```
+
+Prefixes are compared without case against the map name; Workshop maps use their display name, without the `workshop/<id>/` folder. Entries in sections that do not match the current map are not checked, so their errors show up only on the maps they apply to. A file with no sections behaves as before.
 
 ### What is rejected
 

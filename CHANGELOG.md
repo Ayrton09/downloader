@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.0
+
+- Added map sections to `downloads.txt`: entries below a line like `[trade_]` load only on maps whose name starts with one of the listed prefixes, and `[*]` goes back to every map.
+- Logged the current map and the number of matched map sections with each load.
+
 ## 1.2.0
 
 - Checked the download, model precache and sound precache tables before adding a file. A full table now skips the remaining files and logs it, instead of stopping the server with `Host_Error: PrecacheModel overflow` or failing silently.

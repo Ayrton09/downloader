@@ -4,7 +4,7 @@
 #pragma semicolon 1
 #pragma newdecls required
 
-#define PLUGIN_VERSION "1.2.0"
+#define PLUGIN_VERSION "1.3.0"
 #define MAX_DIRECTORY_DEPTH 16
 #define LINE_BUFFER_SIZE 1024
 
@@ -163,8 +163,13 @@ int LoadDownloads()
         return 0;
     }
 
+    char mapName[PLATFORM_MAX_PATH];
+    GetCurrentMapName(mapName, sizeof(mapName));
+
     int total;
     int lineNumber;
+    int matchedSections;
+    bool sectionActive = true;
     char line[LINE_BUFFER_SIZE];
     char resolvedPath[PLATFORM_MAX_PATH];
 
@@ -188,6 +193,21 @@ int LoadDownloads()
         TrimString(line);
 
         if (IsIgnoredLine(line))
+        {
+            continue;
+        }
+
+        if (IsSectionHeader(line))
+        {
+            sectionActive = SectionMatchesMap(line, mapName, lineNumber);
+            if (sectionActive && StrContains(line, "*") == -1)
+            {
+                matchedSections++;
+            }
+            continue;
+        }
+
+        if (!sectionActive)
         {
             continue;
         }
@@ -239,8 +259,8 @@ int LoadDownloads()
 
     delete file;
 
-    LogMessage("[Downloader] Processed files: %d. Skipped: %d blocked, %d junk, %d over engine limits.",
-        total, g_iSkippedBlocked, g_iSkippedJunk, g_iSkippedFull);
+    LogMessage("[Downloader] Map %s: %d map sections matched. Processed files: %d. Skipped: %d blocked, %d junk, %d over engine limits.",
+        mapName, matchedSections, total, g_iSkippedBlocked, g_iSkippedJunk, g_iSkippedFull);
 
     if ((g_iSkippedBlocked > 0 || g_iSkippedJunk > 0) && !g_cvDebug.BoolValue)
     {
@@ -615,6 +635,65 @@ bool IsBlockedRoot(const char[] path)
         {
             return true;
         }
+    }
+
+    return false;
+}
+
+// Map name without the workshop folder and id, e.g. "trade_minecraft".
+void GetCurrentMapName(char[] mapName, int maxlen)
+{
+    char currentMap[PLATFORM_MAX_PATH];
+    GetCurrentMap(currentMap, sizeof(currentMap));
+
+    if (!GetMapDisplayName(currentMap, mapName, maxlen))
+    {
+        strcopy(mapName, maxlen, currentMap);
+    }
+}
+
+bool IsSectionHeader(const char[] line)
+{
+    int length = strlen(line);
+    return length >= 2 && line[0] == '[' && line[length - 1] == ']';
+}
+
+// "[*]" matches every map. "[trade_, jb_]" matches maps whose name starts
+// with any of the listed prefixes; a full map name is a prefix of itself.
+bool SectionMatchesMap(const char[] header, const char[] mapName, int lineNumber)
+{
+    char inner[LINE_BUFFER_SIZE];
+    strcopy(inner, sizeof(inner), header[1]);
+    inner[strlen(inner) - 1] = '\0';
+    TrimString(inner);
+
+    if (StrEqual(inner, "*"))
+    {
+        return true;
+    }
+
+    char prefixes[16][128];
+    int count = ExplodeString(inner, ",", prefixes, sizeof(prefixes), sizeof(prefixes[]));
+    int valid;
+
+    for (int i = 0; i < count; i++)
+    {
+        TrimString(prefixes[i]);
+        if (prefixes[i][0] == '\0')
+        {
+            continue;
+        }
+
+        valid++;
+        if (StartsWith(mapName, prefixes[i], false))
+        {
+            return true;
+        }
+    }
+
+    if (valid == 0)
+    {
+        LogError("[Downloader] Line %d: empty map section, its entries are skipped: %s", lineNumber, header);
     }
 
     return false;
