@@ -3,10 +3,17 @@
 
 #pragma semicolon 1
 #pragma newdecls required
+// Folder recursion keeps two path buffers per level; leave room for all 16.
+#pragma dynamic 32768
 
-#define PLUGIN_VERSION "1.3.0"
+#define PLUGIN_VERSION "1.4.0"
 #define MAX_DIRECTORY_DEPTH 16
 #define LINE_BUFFER_SIZE 1024
+#define MAX_MODEL_COMPANIONS 8
+
+// LoadDownloads() failures.
+#define LOAD_NO_LIST -1
+#define LOAD_NO_TABLE -2
 
 // Top-level folders that hold server-side files only. A downloads.txt entry
 // below any of them is rejected.
@@ -81,6 +88,10 @@ ConVar g_cvDebug;
 ConVar g_cvReserve;
 StringMap g_smProcessed;
 StringMap g_smResolved;
+// Lowercased "folder/file" -> file name as stored on disk, filled one folder
+// at a time, so model companions are found with their real casing.
+StringMap g_smFolderIndex;
+StringMap g_smIndexedFolders;
 
 int g_iDownloadsTable = INVALID_STRING_TABLE;
 int g_iModelTable = INVALID_STRING_TABLE;
@@ -93,6 +104,13 @@ bool g_bSoundsFullReported;
 int g_iSkippedBlocked;
 int g_iSkippedJunk;
 int g_iSkippedFull;
+int g_iErrors;
+
+// Set when a file could not be added because the download table is out of
+// room; the rest of the list is then not read.
+bool g_bListCut;
+int g_iCurrentLine;
+int g_iCutLine;
 
 public Plugin myinfo =
 {
@@ -112,6 +130,8 @@ public void OnPluginStart()
 
     g_smProcessed = new StringMap();
     g_smResolved = new StringMap();
+    g_smFolderIndex = new StringMap();
+    g_smIndexedFolders = new StringMap();
 }
 
 // Runs after every plugin's OnMapStart, so their precaches are already counted
@@ -124,16 +144,32 @@ public void OnConfigsExecuted()
 public Action Command_ReloadDownloads(int client, int args)
 {
     int total = LoadDownloads();
-    ReplyToCommand(client, "[SM] Download list reloaded. Processed files: %d. Skipped: %d blocked, %d junk, %d over engine limits.",
-        total, g_iSkippedBlocked, g_iSkippedJunk, g_iSkippedFull);
+    if (total == LOAD_NO_TABLE)
+    {
+        ReplyToCommand(client, "[SM] Download list not reloaded: the engine has no \"downloadables\" table. See the SourceMod error log.");
+        return Plugin_Handled;
+    }
+
+    if (total == LOAD_NO_LIST)
+    {
+        ReplyToCommand(client, "[SM] Download list not reloaded: downloads.txt is missing or could not be read. See the SourceMod error log.");
+        return Plugin_Handled;
+    }
+
+    ReplyToCommand(client, "[SM] Download list reloaded. Processed files: %d. Skipped: %d blocked, %d junk, %d over engine limits. Errors: %d.",
+        total, g_iSkippedBlocked, g_iSkippedJunk, g_iSkippedFull, g_iErrors);
     ReplyToCommand(client, "[SM] Players already connected keep the previous list until the next map change.");
     return Plugin_Handled;
 }
 
+// Returns the number of files added, LOAD_NO_TABLE when the engine has no
+// download table, or LOAD_NO_LIST when downloads.txt cannot be read.
 int LoadDownloads()
 {
     g_smProcessed.Clear();
     g_smResolved.Clear();
+    g_smFolderIndex.Clear();
+    g_smIndexedFolders.Clear();
 
     g_iDownloadsTable = FindStringTable("downloadables");
     g_iModelTable = FindStringTable("modelprecache");
@@ -146,6 +182,27 @@ int LoadDownloads()
     g_iSkippedBlocked = 0;
     g_iSkippedJunk = 0;
     g_iSkippedFull = 0;
+    g_iErrors = 0;
+
+    g_bListCut = false;
+    g_iCurrentLine = 0;
+    g_iCutLine = 0;
+
+    if (g_iDownloadsTable == INVALID_STRING_TABLE)
+    {
+        LogError("[Downloader] Engine table \"downloadables\" not found; nothing was loaded.");
+        return LOAD_NO_TABLE;
+    }
+
+    if (g_iModelTable == INVALID_STRING_TABLE)
+    {
+        LogError("[Downloader] Engine table \"modelprecache\" not found; models are skipped.");
+    }
+
+    if (g_iSoundTable == INVALID_STRING_TABLE)
+    {
+        LogError("[Downloader] Engine table \"soundprecache\" not found; sounds under sound/ are skipped.");
+    }
 
     char configPath[PLATFORM_MAX_PATH];
     BuildPath(Path_SM, configPath, sizeof(configPath), "configs/downloader/downloads.txt");
@@ -153,14 +210,14 @@ int LoadDownloads()
     if (!FileExists(configPath))
     {
         LogError("[Downloader] File not found: %s", configPath);
-        return 0;
+        return LOAD_NO_LIST;
     }
 
     File file = OpenFile(configPath, "r");
     if (file == null)
     {
         LogError("[Downloader] Could not open: %s", configPath);
-        return 0;
+        return LOAD_NO_LIST;
     }
 
     char mapName[PLATFORM_MAX_PATH];
@@ -175,11 +232,18 @@ int LoadDownloads()
 
     while (!file.EndOfFile() && file.ReadLine(line, sizeof(line)))
     {
+        if (g_bListCut)
+        {
+            break;
+        }
+
         lineNumber++;
+        g_iCurrentLine = lineNumber;
 
         if (IsTruncatedLine(line, sizeof(line)))
         {
             LogError("[Downloader] Line %d is longer than %d characters, skipped.", lineNumber, sizeof(line) - 1);
+            g_iErrors++;
             SkipRestOfLine(file);
             continue;
         }
@@ -199,11 +263,22 @@ int LoadDownloads()
 
         if (IsSectionHeader(line))
         {
-            sectionActive = SectionMatchesMap(line, mapName, lineNumber);
-            if (sectionActive && StrContains(line, "*") == -1)
+            bool everyMap;
+            sectionActive = SectionMatchesMap(line, mapName, lineNumber, everyMap);
+            if (sectionActive && !everyMap)
             {
                 matchedSections++;
             }
+            continue;
+        }
+
+        // A "[" line without its closing "]" would otherwise be read as a path
+        // and leave the previous section in effect for the lines below it.
+        if (line[0] == '[')
+        {
+            LogError("[Downloader] Line %d: map section without a closing \"]\"; its entries are skipped until the next section: %s", lineNumber, line);
+            g_iErrors++;
+            sectionActive = false;
             continue;
         }
 
@@ -217,24 +292,35 @@ int LoadDownloads()
         if (strlen(line) >= PLATFORM_MAX_PATH)
         {
             LogError("[Downloader] Line %d: path longer than %d characters, skipped.", lineNumber, PLATFORM_MAX_PATH - 1);
+            g_iErrors++;
             continue;
         }
 
         if (!IsValidRelativePath(line))
         {
             LogError("[Downloader] Line %d: invalid path: %s", lineNumber, line);
+            g_iErrors++;
+            continue;
+        }
+
+        if (HasHiddenSegment(line))
+        {
+            LogError("[Downloader] Line %d: hidden file or folder, not offered to clients: %s", lineNumber, line);
+            g_iSkippedJunk++;
             continue;
         }
 
         if (IsBlockedRoot(line))
         {
             LogError("[Downloader] Line %d: server-side folder, not offered to clients: %s", lineNumber, line);
+            g_iSkippedBlocked++;
             continue;
         }
 
         if (!ResolvePathCasing(line, resolvedPath, sizeof(resolvedPath)))
         {
             LogError("[Downloader] Line %d: path does not exist: %s", lineNumber, line);
+            g_iErrors++;
             continue;
         }
 
@@ -254,13 +340,23 @@ int LoadDownloads()
         else
         {
             LogError("[Downloader] Line %d: resolved path is not a file or directory: %s", lineNumber, resolvedPath);
+            g_iErrors++;
         }
     }
 
     delete file;
 
-    LogMessage("[Downloader] Map %s: %d map sections matched. Processed files: %d. Skipped: %d blocked, %d junk, %d over engine limits.",
-        mapName, matchedSections, total, g_iSkippedBlocked, g_iSkippedJunk, g_iSkippedFull);
+    // Nothing else fits once the download table is out of room, so the rest of
+    // the list and of the folder being walked is neither processed nor counted.
+    // A list whose last file takes the last free slot is not cut.
+    if (g_bListCut)
+    {
+        LogError("[Downloader] The download table ran out of room while processing line %d; files after that point were not processed or counted.", g_iCutLine);
+        g_iErrors++;
+    }
+
+    LogMessage("[Downloader] Map %s: %d map sections matched. Processed files: %d. Skipped: %d blocked, %d junk, %d over engine limits. Errors: %d.",
+        mapName, matchedSections, total, g_iSkippedBlocked, g_iSkippedJunk, g_iSkippedFull, g_iErrors);
 
     if ((g_iSkippedBlocked > 0 || g_iSkippedJunk > 0) && !g_cvDebug.BoolValue)
     {
@@ -275,6 +371,7 @@ int ProcessDirectory(const char[] dir, int depth)
     if (depth > MAX_DIRECTORY_DEPTH)
     {
         LogError("[Downloader] Maximum depth of %d directories reached, not descending into: %s", MAX_DIRECTORY_DEPTH, dir);
+        g_iErrors++;
         return 0;
     }
 
@@ -282,6 +379,7 @@ int ProcessDirectory(const char[] dir, int depth)
     if (listing == null)
     {
         LogError("[Downloader] Could not open directory: %s", dir);
+        g_iErrors++;
         return 0;
     }
 
@@ -297,10 +395,31 @@ int ProcessDirectory(const char[] dir, int depth)
             continue;
         }
 
-        Format(fullPath, sizeof(fullPath), "%s/%s", dir, entry);
+        if (g_bListCut)
+        {
+            break;
+        }
+
+        if (!BuildChildPath(dir, entry, fullPath, sizeof(fullPath)))
+        {
+            LogError("[Downloader] Path longer than %d characters, skipped: %s/%s", sizeof(fullPath) - 1, dir, entry);
+            g_iErrors++;
+            continue;
+        }
 
         if (type == FileType_Directory)
         {
+            // Hidden folders (.git, .svn, ...) hold tool data, not game content.
+            if (entry[0] == '.')
+            {
+                g_iSkippedJunk++;
+                if (g_cvDebug.BoolValue)
+                {
+                    PrintToServer("[Downloader] Skipping hidden folder: %s", fullPath);
+                }
+                continue;
+            }
+
             total += ProcessDirectory(fullPath, depth + 1);
         }
         else if (type == FileType_File)
@@ -339,6 +458,19 @@ int ValidateAndProcessFile(const char[] path, int lineNumber)
     if (!FileExists(path))
     {
         LogError("[Downloader] File not found: %s", path);
+        g_iErrors++;
+        return 0;
+    }
+
+    // A file that would need a new download slot when none is left ends the
+    // load; this is the first file that does not fit, not just a full table.
+    if (IsDownloadTableExhausted() && NeedsTableSlot(g_iDownloadsTable, path))
+    {
+        if (!g_bListCut)
+        {
+            g_bListCut = true;
+            g_iCutLine = g_iCurrentLine;
+        }
         return 0;
     }
 
@@ -363,8 +495,27 @@ int ProcessModel(const char[] path)
         return 0;
     }
 
+    // Companions are looked up once, with their casing on disk, and the same
+    // list is used to check room and to add them.
+    char companions[MAX_MODEL_COMPANIONS][PLATFORM_MAX_PATH];
+    int companionCount = FindModelCompanions(path, companions);
+    if (companionCount < 0)
+    {
+        // Without the folder listing the companions cannot be checked, and a
+        // model sent without its .vvd/.vtx files is broken for clients.
+        LogError("[Downloader] Model skipped, its companion files could not be checked: %s", path);
+        g_iErrors++;
+        return 0;
+    }
+
     int needed = NeedsTableSlot(g_iDownloadsTable, path) ? 1 : 0;
-    needed += CountPendingCompanions(path);
+    for (int i = 0; i < companionCount; i++)
+    {
+        if (!g_smProcessed.ContainsKey(companions[i]) && NeedsTableSlot(g_iDownloadsTable, companions[i]))
+        {
+            needed++;
+        }
+    }
 
     if (needed > GetTableRoom(g_iDownloadsTable))
     {
@@ -377,8 +528,22 @@ int ProcessModel(const char[] path)
         return 0;
     }
 
-    PrecacheModel(path, true);
-    return 1 + AddModelCompanionFiles(path);
+    if (PrecacheModel(path, true) == 0)
+    {
+        LogError("[Downloader] The engine did not precache model: %s", path);
+        g_iErrors++;
+    }
+
+    int total = 1;
+    for (int i = 0; i < companionCount; i++)
+    {
+        if (AddDownload(companions[i]))
+        {
+            total++;
+        }
+    }
+
+    return total;
 }
 
 int ProcessSound(const char[] path)
@@ -400,7 +565,12 @@ int ProcessSound(const char[] path)
         return 0;
     }
 
-    PrecacheSound(soundPath, true);
+    if (!PrecacheSound(soundPath, true))
+    {
+        LogError("[Downloader] The engine did not precache sound: %s", path);
+        g_iErrors++;
+    }
+
     return 1;
 }
 
@@ -428,35 +598,39 @@ bool AddDownload(const char[] path)
     return true;
 }
 
-int AddModelCompanionFiles(const char[] modelPath)
+// Fills companions with the model's existing companion files, spelled as on
+// disk ("Hat.DX90.VTX" is found for "Hat.mdl"). Returns how many were found,
+// or -1 when the model's folder cannot be listed.
+int FindModelCompanions(const char[] modelPath, char companions[MAX_MODEL_COMPANIONS][PLATFORM_MAX_PATH])
 {
-    int total;
-    char path[PLATFORM_MAX_PATH];
+    char folder[PLATFORM_MAX_PATH];
+    char baseName[PLATFORM_MAX_PATH];
+    char name[PLATFORM_MAX_PATH];
 
-    for (int i = 0; i < sizeof(g_sModelCompanions); i++)
+    SplitFolderAndName(modelPath, folder, sizeof(folder), baseName, sizeof(baseName));
+
+    if (!IndexFolder(folder))
     {
-        if (BuildCompanionPath(modelPath, g_sModelCompanions[i], path, sizeof(path))
-            && FileExists(path)
-            && AddDownload(path))
-        {
-            total++;
-        }
+        return -1;
     }
 
-    return total;
-}
-
-int CountPendingCompanions(const char[] modelPath)
-{
-    int count;
-    char path[PLATFORM_MAX_PATH];
-
-    for (int i = 0; i < sizeof(g_sModelCompanions); i++)
+    int dot = FindCharInString(baseName, '.', true);
+    if (dot == -1)
     {
-        if (BuildCompanionPath(modelPath, g_sModelCompanions[i], path, sizeof(path))
-            && !g_smProcessed.ContainsKey(path)
-            && FileExists(path)
-            && NeedsTableSlot(g_iDownloadsTable, path))
+        return 0;
+    }
+    baseName[dot] = '\0';
+
+    int count;
+    for (int i = 0; i < sizeof(g_sModelCompanions) && count < MAX_MODEL_COMPANIONS; i++)
+    {
+        if (strlen(baseName) + strlen(g_sModelCompanions[i]) >= sizeof(name))
+        {
+            continue;
+        }
+
+        FormatEx(name, sizeof(name), "%s%s", baseName, g_sModelCompanions[i]);
+        if (FindFileInFolder(folder, name, companions[count], sizeof(companions[])))
         {
             count++;
         }
@@ -465,47 +639,141 @@ int CountPendingCompanions(const char[] modelPath)
     return count;
 }
 
-bool BuildCompanionPath(const char[] modelPath, const char[] suffix, char[] path, int maxlen)
-{
-    int dot = FindCharInString(modelPath, '.', true);
-    if (dot == -1)
-    {
-        return false;
-    }
-
-    strcopy(path, maxlen, modelPath);
-    path[dot] = '\0';
-    StrCat(path, maxlen, suffix);
-    return true;
-}
-
 bool IsCompanionOfExistingModel(const char[] path)
 {
+    char folder[PLATFORM_MAX_PATH];
+    char name[PLATFORM_MAX_PATH];
     char modelPath[PLATFORM_MAX_PATH];
+
+    SplitFolderAndName(path, folder, sizeof(folder), name, sizeof(name));
 
     for (int i = 0; i < sizeof(g_sModelCompanions); i++)
     {
-        int baseLength = strlen(path) - strlen(g_sModelCompanions[i]);
-        if (baseLength <= 0 || !StrEqual(path[baseLength], g_sModelCompanions[i], false))
+        int baseLength = strlen(name) - strlen(g_sModelCompanions[i]);
+        if (baseLength <= 0 || !StrEqual(name[baseLength], g_sModelCompanions[i], false))
         {
             continue;
         }
 
-        strcopy(modelPath, sizeof(modelPath), path);
-        modelPath[baseLength] = '\0';
-        StrCat(modelPath, sizeof(modelPath), ".mdl");
-
-        if (FileExists(modelPath))
-        {
-            return true;
-        }
-
-        modelPath[baseLength] = '\0';
-        StrCat(modelPath, sizeof(modelPath), ".MDL");
-        return FileExists(modelPath);
+        name[baseLength] = '\0';
+        StrCat(name, sizeof(name), ".mdl");
+        return FindFileInFolder(folder, name, modelPath, sizeof(modelPath));
     }
 
     return false;
+}
+
+void SplitFolderAndName(const char[] path, char[] folder, int folderLength, char[] name, int nameLength)
+{
+    int slash = FindCharInString(path, '/', true);
+    if (slash == -1)
+    {
+        folder[0] = '\0';
+        strcopy(name, nameLength, path);
+        return;
+    }
+
+    strcopy(folder, folderLength, path);
+    if (slash < folderLength)
+    {
+        folder[slash] = '\0';
+    }
+    strcopy(name, nameLength, path[slash + 1]);
+}
+
+// Finds a file in folder by name and writes its path with the casing on disk.
+// A file named exactly as asked wins; otherwise the match ignores case. The
+// folder part of the key is kept as is, so on Linux "Pack" and "pack" stay
+// separate folders. Each folder is listed once per load.
+bool FindFileInFolder(const char[] folder, const char[] name, char[] path, int maxlen)
+{
+    if (!IndexFolder(folder))
+    {
+        return false;
+    }
+
+    char key[PLATFORM_MAX_PATH * 2];
+    char diskName[PLATFORM_MAX_PATH];
+
+    BuildIndexKey(key, sizeof(key), "e", folder, name);
+    if (!g_smFolderIndex.GetString(key, diskName, sizeof(diskName)))
+    {
+        BuildIndexKey(key, sizeof(key), "i", folder, name);
+        if (!g_smFolderIndex.GetString(key, diskName, sizeof(diskName)))
+        {
+            return false;
+        }
+    }
+
+    return BuildChildPath(folder, diskName, path, maxlen);
+}
+
+// kind "e" keys the exact file name, kind "i" its lowercase form.
+void BuildIndexKey(char[] key, int maxlen, const char[] kind, const char[] folder, const char[] name)
+{
+    char lowerName[PLATFORM_MAX_PATH];
+    strcopy(lowerName, sizeof(lowerName), name);
+    if (kind[0] == 'i')
+    {
+        LowercaseString(lowerName);
+    }
+
+    FormatEx(key, maxlen, "%s|%s/%s", kind, folder, lowerName);
+}
+
+// Returns false when the folder cannot be listed. The result is kept for the
+// rest of the load, so a failing folder is reported once, not once per model.
+bool IndexFolder(const char[] folder)
+{
+    bool indexed;
+    if (g_smIndexedFolders.GetValue(folder, indexed))
+    {
+        return indexed;
+    }
+
+    DirectoryListing listing = OpenDirectory(folder[0] == '\0' ? "." : folder);
+    g_smIndexedFolders.SetValue(folder, listing != null);
+
+    if (listing == null)
+    {
+        LogError("[Downloader] Could not open directory to look up model files: %s", folder[0] == '\0' ? "." : folder);
+        g_iErrors++;
+        return false;
+    }
+
+    FileType type;
+    char entry[PLATFORM_MAX_PATH];
+    char key[PLATFORM_MAX_PATH * 2];
+
+    while (listing.GetNext(entry, sizeof(entry), type))
+    {
+        if (type != FileType_File)
+        {
+            continue;
+        }
+
+        BuildIndexKey(key, sizeof(key), "e", folder, entry);
+        g_smFolderIndex.SetString(key, entry);
+
+        // When two files differ only in case, the first one listed answers
+        // case-insensitive lookups; an exact name is found by its "e" key.
+        BuildIndexKey(key, sizeof(key), "i", folder, entry);
+        if (!g_smFolderIndex.ContainsKey(key))
+        {
+            g_smFolderIndex.SetString(key, entry);
+        }
+    }
+
+    delete listing;
+    return true;
+}
+
+void LowercaseString(char[] text)
+{
+    for (int i = 0; text[i] != '\0'; i++)
+    {
+        text[i] = CharToLower(text[i]);
+    }
 }
 
 bool GetSoundPath(const char[] path, char[] soundPath, int maxlen)
@@ -527,20 +795,27 @@ bool GetSoundPath(const char[] path, char[] soundPath, int maxlen)
     return true;
 }
 
+// A missing table has no room, so files that need it are skipped instead of
+// being added without a capacity check.
 bool NeedsTableSlot(int table, const char[] value)
 {
-    return table != INVALID_STRING_TABLE && FindStringIndex(table, value) == INVALID_STRING_INDEX;
+    return table == INVALID_STRING_TABLE || FindStringIndex(table, value) == INVALID_STRING_INDEX;
 }
 
 int GetTableRoom(int table)
 {
     if (table == INVALID_STRING_TABLE)
     {
-        return cellmax;
+        return 0;
     }
 
     int room = GetStringTableMaxStrings(table) - GetTableReserve(table) - GetStringTableNumStrings(table);
     return room > 0 ? room : 0;
+}
+
+bool IsDownloadTableExhausted()
+{
+    return GetTableRoom(g_iDownloadsTable) < 1;
 }
 
 int GetTableReserve(int table)
@@ -558,6 +833,13 @@ void ReportTableFull(const char[] name, int table, bool &reported, const char[] 
     }
 
     reported = true;
+
+    if (table == INVALID_STRING_TABLE)
+    {
+        LogError("[Downloader] Engine table \"%s\" is not available. %s and every further file that needs it were skipped.", name, path);
+        return;
+    }
+
     LogError("[Downloader] Engine table \"%s\" reached its limit (%d of %d entries used, %d kept free by sm_downloader_reserve). %s and every further file that needs it were skipped. Narrow downloads.txt.",
         name, GetStringTableNumStrings(table), GetStringTableMaxStrings(table), GetTableReserve(table), path);
 }
@@ -618,6 +900,18 @@ void ReportSkipped(const char[] path, SkipReason reason, int lineNumber)
     }
 }
 
+// True when any part of the path starts with a dot (".git", ".hidden.vmt").
+// "." and ".." segments are rejected earlier as invalid paths.
+bool HasHiddenSegment(const char[] path)
+{
+    if (path[0] == '.')
+    {
+        return true;
+    }
+
+    return StrContains(path, "/.") != -1;
+}
+
 bool IsBlockedRoot(const char[] path)
 {
     char root[PLATFORM_MAX_PATH];
@@ -660,40 +954,53 @@ bool IsSectionHeader(const char[] line)
 
 // "[*]" matches every map. "[trade_, jb_]" matches maps whose name starts
 // with any of the listed prefixes; a full map name is a prefix of itself.
-bool SectionMatchesMap(const char[] header, const char[] mapName, int lineNumber)
+// There is no limit on the number of prefixes in one section.
+bool SectionMatchesMap(const char[] header, const char[] mapName, int lineNumber, bool &everyMap)
 {
     char inner[LINE_BUFFER_SIZE];
     strcopy(inner, sizeof(inner), header[1]);
     inner[strlen(inner) - 1] = '\0';
     TrimString(inner);
 
-    if (StrEqual(inner, "*"))
+    everyMap = StrEqual(inner, "*");
+    if (everyMap)
     {
         return true;
     }
 
-    char prefixes[16][128];
-    int count = ExplodeString(inner, ",", prefixes, sizeof(prefixes), sizeof(prefixes[]));
+    char prefix[LINE_BUFFER_SIZE];
+    int position;
+    int next;
     int valid;
 
-    for (int i = 0; i < count; i++)
+    do
     {
-        TrimString(prefixes[i]);
-        if (prefixes[i][0] == '\0')
+        next = SplitString(inner[position], ",", prefix, sizeof(prefix));
+        if (next == -1)
         {
-            continue;
+            strcopy(prefix, sizeof(prefix), inner[position]);
+        }
+        else
+        {
+            position += next;
         }
 
-        valid++;
-        if (StartsWith(mapName, prefixes[i], false))
+        TrimString(prefix);
+        if (prefix[0] != '\0')
         {
-            return true;
+            valid++;
+            if (StartsWith(mapName, prefix, false))
+            {
+                return true;
+            }
         }
     }
+    while (next != -1);
 
     if (valid == 0)
     {
         LogError("[Downloader] Line %d: empty map section, its entries are skipped: %s", lineNumber, header);
+        g_iErrors++;
     }
 
     return false;
@@ -868,7 +1175,10 @@ bool ResolvePathCasing(const char[] path, char[] resolvedPath, int maxlen)
 bool ResolvePathSegment(const char[] parent, const char[] segment, char[] resolvedPath, int maxlen)
 {
     char exactPath[PLATFORM_MAX_PATH];
-    BuildChildPath(parent, segment, exactPath, sizeof(exactPath));
+    if (!BuildChildPath(parent, segment, exactPath, sizeof(exactPath)))
+    {
+        return false;
+    }
 
     if (g_smResolved.GetString(exactPath, resolvedPath, maxlen))
     {
@@ -887,7 +1197,11 @@ bool ResolvePathSegment(const char[] parent, const char[] segment, char[] resolv
         strcopy(match, sizeof(match), segment);
     }
 
-    BuildChildPath(parent, match, resolvedPath, maxlen);
+    if (!BuildChildPath(parent, match, resolvedPath, maxlen))
+    {
+        return false;
+    }
+
     g_smResolved.SetString(exactPath, resolvedPath);
     return true;
 }
@@ -939,15 +1253,31 @@ bool FindDirectoryEntry(const char[] parent, const char[] segment, char[] match,
     return found;
 }
 
-void BuildChildPath(const char[] parent, const char[] child, char[] path, int maxlen)
+// Returns false, leaving path untouched, when "parent/child" does not fit in
+// maxlen; a cut path could name a different file.
+bool BuildChildPath(const char[] parent, const char[] child, char[] path, int maxlen)
 {
+    int length = strlen(child);
+    if (parent[0] != '\0')
+    {
+        length += strlen(parent) + 1;
+    }
+
+    if (length >= maxlen)
+    {
+        return false;
+    }
+
     if (parent[0] == '\0')
     {
         strcopy(path, maxlen, child);
-        return;
+    }
+    else
+    {
+        FormatEx(path, maxlen, "%s/%s", parent, child);
     }
 
-    Format(path, maxlen, "%s/%s", parent, child);
+    return true;
 }
 
 bool HasExtension(const char[] path, const char[] extension)

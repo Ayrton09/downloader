@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.0
+
+- Found model companion files with their casing on disk, so `Hat.DX90.VTX` or `HAT.VVD` are added with `Hat.mdl` on Linux too, and each model folder is listed once per load instead of checking every companion twice. A file named exactly as expected wins over one that differs only in case, and folders that differ only in case stay separate. A model whose folder cannot be listed is skipped and logged instead of being added without its companions.
+- Skipped hidden folders (`.git`, `.svn`, ...) inside listed folders, and rejected `downloads.txt` paths that name or go through a hidden file or folder.
+- Logged models and sounds the engine did not precache.
+- Skipped and logged paths that do not fit in 255 characters instead of cutting them.
+- Skipped files that need an engine table the game does not have, instead of adding them without a capacity check.
+- Reported in `sm_reload_downloads` when `downloads.txt` is missing or unreadable, or when the engine has no download table, instead of a successful reload with 0 files.
+- Skipped the entries below a map section line without a closing `]`, which previously stayed in the previous section.
+- Removed the limit of 16 prefixes per map section.
+- Counted errors (invalid or missing paths, unreadable folders (also when looking up model files), folders past the depth limit, malformed sections, precache failures) in the load summary and the reload reply.
+- Stopped reading the list and walking folders once the download table has no room left, and logged the line where that happened. A list whose last file takes the last free slot is not reported as cut.
+
 ## 1.3.0
 
 - Added map sections to `downloads.txt`: entries below a line like `[trade_]` load only on maps whose name starts with one of the listed prefixes, and `[*]` goes back to every map.
